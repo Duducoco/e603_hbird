@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+/.fsm.sch.verilog.xml
+/tools/elf/
+/tools/nuclei-gcc-2024.06/
+/tools/slang-install/
