@@ -177,8 +177,8 @@ def build_index(args):
 
 def capture(args):
     vdb = E630Vdb(args.vdb)
-    index = codec.load_index(args.points)
-    if vdb.fingerprint() != index['layout_id'] or 'raw_slots' not in index:
+    index, layout_id = codec.capture_index(args.points, vdb, args.cache)
+    if layout_id != index['layout_id'] or 'raw_slots' not in index:
         raise ValueError('VDB layout does not match the E630 point table')
     raw = {metric: Vdb.hits(vdb, args.test, metric) for metric in METRICS}
     values = []
@@ -253,6 +253,7 @@ def main():
             parser.add_argument('vdb', type=Path)
             parser.add_argument('test')
             parser.add_argument('output', type=Path)
+            parser.add_argument('--cache', type=Path, help='reuse validated point-table data for unchanged inputs')
         else:
             parser.add_argument('points', type=Path)
             parser.add_argument('hits', type=Path)
