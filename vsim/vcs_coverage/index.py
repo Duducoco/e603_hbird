@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Run the workspace VCS bitmap tools with the E630 VDB adapter."""
+"""Run the workspace VCS bitmap tools with the E603 VDB adapter."""
 
 import argparse
 from collections import defaultdict
-import csv
 from functools import lru_cache
 import hashlib
 import importlib.util
 import math
+import os
 from pathlib import Path
 import re
 import sys
@@ -15,12 +15,12 @@ import sys
 
 sys.dont_write_bytecode = True
 DUT = Path(__file__).resolve().parents[2]
-REFERENCE = DUT.parent / 'openc910/smart_run/vcs_coverage'
+REFERENCE = Path(os.environ.get('PRECOV_VCS_CODEC_DIR') or (DUT.parent / 'openc910/smart_run/vcs_coverage'))
 sys.path.insert(0, str(REFERENCE))
 spec = importlib.util.spec_from_file_location('reference_vcs_index', REFERENCE / 'index.py')
 codec = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(codec)
-from vdb import METRICS, POINTS, Vdb, fsm_points, location, toggle_ranges, xml
+from vdb import METRICS, POINTS, Vdb, fsm_points, location, toggle_ranges
 
 
 def line_layout(shape):
@@ -92,6 +92,10 @@ class E630Vdb(Vdb):
                     checksum = shape.get('chksum')
                     if name in found or owners.get(name) != shape.get('name'):
                         raise ValueError(f'{test}: invalid FSM binding for {name}')
+                    if name in rows:
+                        bits, actual = rows[name]
+                        if len(bits) != len(points) or (actual is not None and actual != checksum):
+                            raise ValueError(f'{test}: {metric} vector does not match layout at {name}')
                     found[name] = (owners[name], checksum, points, len(points), None)
         else:
             bindings = {node.get('name'): node.get('chksum') for node in
@@ -118,6 +122,8 @@ class E630Vdb(Vdb):
             for name, (bits, actual_checksum) in rows.items():
                 module = owners[name]
                 checksum = bindings.get(name, actual_checksum)
+                if actual_checksum is not None and actual_checksum != checksum:
+                    raise ValueError(f'{test}: {metric} vector does not match layout at {name}')
                 matches = [item for item in by_module[module]
                            if item[2] == len(bits) and (checksum is None or checksum == item[0])]
                 # A checksum-less row must resolve to one descriptor sequence.
@@ -127,10 +133,6 @@ class E630Vdb(Vdb):
                 found[name] = (module, *chosen)
         if found.keys() != rows.keys():
             raise ValueError(f'{test}: static and runtime {metric} bindings differ')
-        for name, (_, checksum, _, width, _) in found.items():
-            bits, actual = rows[name]
-            if len(bits) != width or (actual is not None and actual != checksum):
-                raise ValueError(f'{test}: {metric} vector does not match layout at {name}')
         return found, rows
 
     def hits(self, test, metric):
@@ -177,9 +179,9 @@ def build_index(args):
 
 def capture(args):
     vdb = E630Vdb(args.vdb)
-    index, layout_id = codec.capture_index(args.points, vdb, args.cache)
-    if layout_id != index['layout_id'] or 'raw_slots' not in index:
-        raise ValueError('VDB layout does not match the E630 point table')
+    index, _ = codec.capture_index(args.points, vdb, args.cache)
+    if 'raw_slots' not in index:
+        raise ValueError('VDB layout does not match the E603 point table')
     raw = {metric: Vdb.hits(vdb, args.test, metric) for metric in METRICS}
     values = []
     for group_id, (metric, _, name, _, checksum, width, _) in enumerate(index['groups']):
@@ -201,36 +203,18 @@ def capture(args):
     print(f'{len(bits):,} points, {bits.count("1"):,} hits in {args.output}')
 
 
-def subtree_summary(args):
-    index = codec.load_index(args.points)
-    instances = index['instances']
-    if args.instance not in instances:
-        raise ValueError(f'Unknown instance {args.instance!r}')
-    bitmap = codec.bitmap_string(codec.load_bitmap(args.hits, index), index)
-    counts = {metric: [0, 0] for metric in METRICS}
-    for metric, _, instance, _, _, width, offset in index['groups']:
-        if instance == args.instance or instance.startswith(args.instance + '.'):
-            counts[metric][0] += bitmap.count('1', offset, offset + width)
-            counts[metric][1] += width
-    writer = csv.writer(sys.stdout)
-    writer.writerow(('instance', 'module', 'metric', 'hits', 'points', 'pct'))
-    for metric, (hits, total) in counts.items():
-        writer.writerow((args.instance, instances[args.instance], metric, hits, total,
-                         f'{100 * hits / total:.2f}' if total else ''))
-
-
 def require_output_path(path):
     target = path.resolve()
     run_root = DUT / 'vsim/run'
     if target.is_relative_to(DUT) and (target == run_root or not target.is_relative_to(run_root)):
-        raise ValueError(f'Output must be under vsim/run or outside the E630 checkout: {path}')
+        raise ValueError(f'Output must be under vsim/run or outside the E603 checkout: {path}')
 
 
 def main():
     codec.Vdb = E630Vdb
     command = sys.argv[1] if len(sys.argv) > 1 else ''
     if command in ('', '-h', '--help'):
-        print('Usage: index.py {index,capture,verify,merge,query,vectors,summary,subtree-summary} ...\n'
+        print('Usage: index.py {index,capture,verify,merge,query,vectors,summary} ...\n'
               'Use index.py COMMAND --help for command options.')
         return
     if command == 'merge':
@@ -241,32 +225,25 @@ def main():
             reference_merge(args)
 
         codec.merge = merge
-    if command in ('index', 'capture', 'subtree-summary'):
+    if command in ('index', 'capture'):
         parser = argparse.ArgumentParser(prog=f'index.py {command}')
         if command == 'index':
             parser.add_argument('vdb', type=Path)
             parser.add_argument('points', type=Path)
             parser.add_argument('--simv', required=True, type=Path)
             parser.add_argument('--test', required=True)
-        elif command == 'capture':
+        else:
             parser.add_argument('points', type=Path)
             parser.add_argument('vdb', type=Path)
             parser.add_argument('test')
             parser.add_argument('output', type=Path)
             parser.add_argument('--cache', type=Path, help='reuse validated point-table data for unchanged inputs')
-        else:
-            parser.add_argument('points', type=Path)
-            parser.add_argument('hits', type=Path)
-            parser.add_argument('--instance', required=True)
         args = parser.parse_args(sys.argv[2:])
         try:
-            if command == 'subtree-summary':
-                subtree_summary(args)
-            else:
-                if not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]*', args.test):
-                    parser.error('invalid VCS test name')
-                require_output_path(args.points if command == 'index' else args.output)
-                (build_index if command == 'index' else capture)(args)
+            if not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]*', args.test):
+                parser.error('invalid VCS test name')
+            require_output_path(args.points if command == 'index' else args.output)
+            (build_index if command == 'index' else capture)(args)
         except (KeyError, ValueError, OSError) as error:
             parser.exit(1, f'{parser.prog}: {error}\n')
     else:
